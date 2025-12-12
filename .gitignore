@@ -1,0 +1,12 @@
+.next
+node_modules
+out
+dist
+build
+.env
+.env.example
+.env*.local
+*.log
+.DS_Store
+.vercel
+.turbo
