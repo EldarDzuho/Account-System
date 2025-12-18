@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabaseDb";
 import { requireAdmin } from "@/lib/auth/adminGuard";
 import { PLATFORM_CATALOG } from "@/lib/platforms";
+import { randomUUID } from "crypto";
 
 async function ensurePlatforms(codes: string[]) {
   const uniqueCodes = [...new Set(codes)].filter(Boolean);
@@ -19,6 +20,7 @@ async function ensurePlatforms(codes: string[]) {
 
     if (!existing) {
       await supabaseAdmin.from('platforms').insert({
+        id: randomUUID(),
         code,
         name: platformMeta.name,
         type: platformMeta.type,
@@ -37,7 +39,11 @@ export async function GET(request: NextRequest) {
 
   let query = supabaseAdmin
     .from('accounts')
-    .select('*')
+    .select(`
+      *,
+      coin_wallets!coin_wallets_account_id_fkey(coins_balance, tokens_balance),
+      xp_profiles!xp_profiles_account_id_fkey(level, xp_total, xp_current_level, xp_next_level)
+    `)
     .eq('is_deleted', false)
     .order('created_at', { ascending: false })
     .limit(100);
@@ -57,34 +63,6 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 
-  // Fetch related data separately
-  if (accounts && accounts.length > 0) {
-    const accountIds = accounts.map(a => a.id);
-
-    const [
-      { data: wallets },
-      { data: xpProfiles },
-      { data: memberships }
-    ] = await Promise.all([
-      supabaseAdmin.from('coin_wallets').select('*').in('account_id', accountIds),
-      supabaseAdmin.from('xp_profiles').select('*').in('account_id', accountIds),
-      supabaseAdmin
-        .from('platform_memberships')
-        .select('*, platform:platform_id(*)')
-        .in('account_id', accountIds),
-    ]);
-
-    // Merge data
-    const enrichedAccounts = accounts.map(account => ({
-      ...account,
-      wallet: wallets?.find(w => w.account_id === account.id) || null,
-      xp_profile: xpProfiles?.find(xp => xp.account_id === account.id) || null,
-      memberships: memberships?.filter(m => m.account_id === account.id) || [],
-    }));
-
-    return NextResponse.json({ data: enrichedAccounts });
-  }
-
   return NextResponse.json({ data: accounts });
 }
 
@@ -94,12 +72,11 @@ export async function POST(request: NextRequest) {
 
   const body = await request.json();
   const {
-    supabaseUserId,
     email,
     name,
+    password,
     status = "ACTIVE",
     initialBalance = 0,
-    platformCodes = [],
   } = body ?? {};
   const numericBalance = Number(initialBalance ?? 0);
 
@@ -107,31 +84,32 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "email is required" }, { status: 400 });
   }
 
+  if (!password) {
+    return NextResponse.json({ error: "password is required" }, { status: 400 });
+  }
+
+  // Auto-enroll in all platforms
+  const allPlatformCodes = PLATFORM_CATALOG.map(p => p.code);
+
   try {
-    await ensurePlatforms(platformCodes);
+    await ensurePlatforms(allPlatformCodes);
     
-    // Create or get Supabase Auth user if supabaseUserId not provided
-    let userId = supabaseUserId;
-    
-    if (!userId) {
-      // Create a user in Supabase Auth
-      const tempPassword = crypto.randomUUID(); // Random password
-      const { data: authUser, error: authError } = await supabaseAdmin.auth.admin.createUser({
-        email,
-        password: tempPassword,
-        email_confirm: true,
-        user_metadata: {
-          name: name || '',
-        },
-      });
+    // Create a user in Supabase Auth with provided password
+    const { data: authUser, error: authError } = await supabaseAdmin.auth.admin.createUser({
+      email,
+      password,
+      email_confirm: true,
+      user_metadata: {
+        name: name || '',
+      },
+    });
 
-      if (authError) {
-        console.error('Auth user creation error:', authError);
-        return NextResponse.json({ error: `Failed to create auth user: ${authError.message}` }, { status: 500 });
-      }
-
-      userId = authUser.user.id;
+    if (authError) {
+      console.error('Auth user creation error:', authError);
+      return NextResponse.json({ error: `Failed to create auth user: ${authError.message}` }, { status: 500 });
     }
+
+    const userId = authUser.user.id;
     
     // Create account
     const { data: account, error: accountError } = await supabaseAdmin
@@ -166,7 +144,7 @@ export async function POST(request: NextRequest) {
     if (walletData && walletData.length > 0 && numericBalance !== 0) {
       await supabaseAdmin
         .from('coin_wallets')
-        .update({ balance: numericBalance })
+        .update({ coins_balance: numericBalance })
         .eq('account_id', account.id);
     }
 
@@ -182,21 +160,19 @@ export async function POST(request: NextRequest) {
       console.error('XP profile creation error:', xpError);
     }
 
-    // Create platform memberships
-    if (platformCodes.length > 0) {
-      const { data: platforms } = await supabaseAdmin
-        .from('platforms')
-        .select('id, code')
-        .in('code', platformCodes);
+    // Create platform memberships for all platforms
+    const { data: platforms } = await supabaseAdmin
+      .from('platforms')
+      .select('id, code')
+      .in('code', allPlatformCodes);
 
-      if (platforms && platforms.length > 0) {
-        await supabaseAdmin.from('platform_memberships').insert(
-          platforms.map(p => ({
-            account_id: account.id,
-            platform_id: p.id,
-          }))
-        );
-      }
+    if (platforms && platforms.length > 0) {
+      await supabaseAdmin.from('platform_memberships').insert(
+        platforms.map(p => ({
+          account_id: account.id,
+          platform_id: p.id,
+        }))
+      );
     }
 
     // Create audit log

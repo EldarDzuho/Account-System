@@ -62,8 +62,9 @@ export interface ActivityEvent {
   account_id: string;
   platform_id: string;
   event_type: string;
-  coins_change: number;
-  xp_change: number;
+  coins_delta: number;
+  tokens_delta: number;
+  xp_delta: number;
   metadata: any;
   created_at: string;
 }
